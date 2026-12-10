@@ -2,6 +2,11 @@
 
 Google Apps Script that copies bank transaction emails (Gmail label `Transaction`) into a Notion spending database every 5 minutes.
 
+## Supported banks
+
+- **CIMB Niaga OCTO**: savings accounts (IDR and USD), via OCTO Tracker emails
+- **Jenius (SMBC Indonesia)**: credit card transaction notifications
+
 ## Setup
 
 ```sh
