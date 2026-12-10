@@ -1,0 +1,11 @@
+# clasp: project binding and login are per-user
+.clasp.json
+.clasprc.json
+
+# secrets
+.env
+*.env
+
+# misc
+node_modules/
+.DS_Store
