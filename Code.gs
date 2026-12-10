@@ -46,14 +46,29 @@ function syncLocked() {
 
   const messages = GmailApp.search(query, 0, 100)
     .flatMap(t => t.getMessages())
-    .filter(m => m.getDate().getTime() > since)
-    .sort((a, b) => a.getDate() - b.getDate());
+    .filter(m => m.getDate().getTime() > since);
+  byDate(messages);
   if (!messages.length) return console.log('Nothing new');
 
+  const { created } = importMessages(messages, props, {
+    afterEach: msg => props.setProperty('WATERMARK', String(msg.getDate().getTime())),
+  });
+  console.log(`Done: ${created} created`);
+}
+
+/**
+ * Parse + create rows for messages (oldest first).
+ * opts: afterEach(msg), deadline (ms; stops early), only (a PARSERS source; other banks are skipped).
+ */
+function importMessages(messages, props, { afterEach, deadline, only } = {}) {
   // One Notion read to dedupe against, instead of a query per email/row.
   const existing = notionExisting(new Date(messages[0].getDate() - 15 * 864e5));
-  let created = 0;
+  let created = 0, done = 0;
   for (const msg of messages) {
+    if (++done % 25 === 0) console.log(`  …${done}/${messages.length} emails, ${created} created`);
+    if (deadline && Date.now() > deadline) {
+      return { created, timedOut: true };
+    }
     if (existing.gmailIds.has(msg.getId())) {
       console.log('Already imported: ' + msg.getSubject());
     } else {
@@ -61,7 +76,9 @@ function syncLocked() {
       const parsed = parseMessage(msg);
       if (fxSeen) props.setProperty('LAST_FX_RATE', String(fxSeen));
       if (!parsed) {
-        console.warn('Unrecognised format: ' + msg.getSubject());
+        if (!only) console.warn('Unrecognised format: ' + msg.getSubject());
+      } else if (only && parsed.source !== only) {
+        // backfilling another bank
       } else {
         if (!parsed.txs.length) console.log(`No spending (${parsed.source}): ${msg.getSubject()}`);
         for (const tx of parsed.txs) {
@@ -74,30 +91,82 @@ function syncLocked() {
         }
       }
     }
-    props.setProperty('WATERMARK', String(msg.getDate().getTime()));
+    if (afterEach) afterEach(msg);
   }
-  console.log(`Done: ${created} created`);
+  return { created, timedOut: false };
+}
+
+/** Sort oldest first, reading each date once (every getDate() is a Gmail call). */
+function byDate(messages) {
+  const t = new Map(messages.map(m => [m, m.getDate().getTime()]));
+  return messages.sort((a, b) => t.get(a) - t.get(b));
+}
+
+// ---------- backfill ----------
+
+// One-off import of older emails. Set these, then run backfill() until it logs "Backfill finished".
+//   bank:  a PARSERS source ('OCTO', 'Jenius CC', 'OCBC', 'Jago'), or '' for every bank
+//   start: first day to import (WIB)
+// Doesn't touch the sync watermark; rows already in Notion are skipped.
+const BACKFILL = { bank: 'Jago', start: '2026-01-01' };
+
+/** Each run imports for ~5 minutes; run it again and it continues where it left off. */
+function backfill() {
+  const { bank, start } = BACKFILL;
+  const parser = bank && PARSERS.find(p => p.source === bank);
+  if (bank && !parser) throw new Error(`Unknown bank "${bank}" — use one of: ${PARSERS.map(p => p.source).join(', ')}`);
+
+  // Resume point, only valid for the same bank + start (changing BACKFILL starts over).
+  const props = PropertiesService.getScriptProperties();
+  const saved = JSON.parse(props.getProperty('BACKFILL_CURSOR') || '{}');
+  const from = saved.bank === bank && saved.start === start ? saved.from
+    : new Date(start + 'T00:00:00+07:00').getTime() / 1000;
+  const query = `label:${LABEL} after:${from - 60}` + (parser && parser.search ? ' ' + parser.search : '');
+
+  const threads = [];
+  for (let i = 0, page; (page = GmailApp.search(query, i, 500)).length; i += page.length) threads.push(...page);
+  const messages = [];
+  for (let i = 0; i < threads.length; i += 500) { // API limit: 500 threads per call
+    messages.push(...GmailApp.getMessagesForThreads(threads.slice(i, i + 500)).flat());
+  }
+  byDate(messages);
+  console.log(`Backfill ${bank || 'all banks'} from ${new Date(from * 1000).toISOString()}: ${messages.length} emails`);
+  if (!messages.length) return console.log('Backfill finished');
+
+  const { created, timedOut } = importMessages(messages, props, {
+    only: bank || undefined,
+    deadline: Date.now() + 5 * 60 * 1000,
+    afterEach: msg => props.setProperty('BACKFILL_CURSOR',
+      JSON.stringify({ bank, start, from: Math.floor(msg.getDate() / 1000) })),
+  });
+  console.log(timedOut ? `${created} created — run backfill again to continue`
+                       : `Backfill finished: ${created} created`);
 }
 
 // ---------- format detection ----------
 // Each parser says whether an email is "its" format by looking at the content, then parses it.
 // To support a new bank, add an entry here. `source` becomes the "Paid with" value.
+// Optional `search`: Gmail search terms that find this bank's emails (makes backfill() faster).
 
 const PARSERS = [
   { source: 'OCTO',      detect: t => /Time \(WIB\) \| Amount \|/.test(t), parse: parseOcto },
   { source: 'Jenius CC', detect: t => /Card number:/.test(t) && /Merchant:/.test(t) && /Total:/.test(t),
     parse: parseJenius },
+  { source: 'OCBC',      detect: t => /QR Payment request has been successful/.test(t) && /Amount Pay/.test(t),
+    parse: parseOcbcQr, search: '"QR Payment request has been successful"' },
+  { source: 'Jago',      detect: t => /You have (made a payment,|sent your money) and here are the details/.test(t) && /Transaction Date/.test(t),
+    parse: parseJago, search: '"You have made a payment"' },
 ];
 
 /** { source, txs } for the first parser that recognises the email, or null. */
 function parseMessage(msg) {
   const html = msg.getBody();
-  const texts = [html ? htmlToText(html) : '', msg.getPlainBody() || ''].filter(Boolean);
-  for (const p of PARSERS) {
-    const t = texts.find(p.detect);
-    if (t) return { source: p.source, txs: p.parse(t) };
-  }
-  return null;
+  const tryText = t => {
+    const p = t && PARSERS.find(p => p.detect(t));
+    return p ? { source: p.source, txs: p.parse(t) } : null;
+  };
+  // Plain body only if the HTML wasn't recognised (each body fetch is a Gmail call).
+  return tryText(html ? htmlToText(html) : '') || tryText(msg.getPlainBody() || '');
 }
 
 // ---------- OCTO (CIMB OCTO tracker) ----------
@@ -218,9 +287,7 @@ function parseJenius(t) {
   const total = (field('Total') || '').match(/([A-Z]{3})\s*([\d.,]+)/);
   if (!merchant || !dt || !total) return [];
 
-  const months = { JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06',
-                   JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12' };
-  const date = `${dt[3]}-${months[dt[2].toUpperCase()]}-${dt[1].padStart(2, '0')}T${dt[4]}:00+07:00`;
+  const date = `${dt[3]}-${MONTHS[dt[2].toUpperCase()]}-${dt[1].padStart(2, '0')}T${dt[4]}:00+07:00`;
   const amount = parseAmount(total[2]);
   const totalLine = (t.match(/Total:.*$/m) || [''])[0];
   return [{
@@ -232,6 +299,92 @@ function parseJenius(t) {
     key: makeKey(date, amount, total[1], card),
   }];
 }
+
+// ---------- OCBC QR payment ----------
+// After htmlToText:
+//   FROM
+//   JOHN DOE
+//   IDR 000000000000
+//   ...
+//   Merchant PAN | 0000000000000000000
+//   EXAMPLE MERCHANT
+//   JAKARTA SELATAN, 12190
+//   ...
+//   Amount Pay | IDR 18900.00
+//   Tip | IDR 0.00
+//   ...
+//   Reference No.: MB20260131221417xxxx      ← MB + yyyyMMddHHmmss (WIB)
+
+function parseOcbcQr(t) {
+  const lines = t.split('\n');
+  const field = name => (t.match(new RegExp('^' + name + '\\s*\\|\\s*(.+)$', 'm')) || [])[1] || '';
+  const money = s => s.match(/([A-Z]{3})\s*([\d.,]+)/);
+  const pay = money(field('Amount Pay'));
+  const tip = money(field('Tip'));
+  const panIdx = lines.findIndex(l => /^Merchant PAN\b/.test(l));
+  const merchant = panIdx >= 0 ? lines[panIdx + 1] : '';
+  const ts = (t.match(/Reference No\.:\s*MB(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})/) || []);
+  if (!pay || !merchant || !ts.length) return [];
+
+  const account = (lines.find(l => /^[A-Z]{3} \d{6,}$/.test(l)) || '').replace(/\D/g, '');
+  const date = `${ts[1]}-${ts[2]}-${ts[3]}T${ts[4]}:${ts[5]}:00+07:00`;
+  const amount = parseAmount(pay[2]) + (tip ? parseAmount(tip[2]) : 0);
+  const start = lines.findIndex(l => l === 'TO');
+  const end = lines.findIndex(l => /^Reference No\./.test(l));
+  return [{
+    date,
+    amount,
+    currency: pay[1],
+    merchant: merchant.replace(/^%\s*/, '').trim(),
+    raw: lines.slice(start >= 0 ? start : 0, end + 1).join('\n'),
+    key: makeKey(date, amount, pay[1], account.slice(-4)),
+  }];
+}
+
+// ---------- Jago payment ----------
+// After htmlToText (in the plain-text version label and value share a line: "To | X 9360…"):
+//   From
+//   | 100000000000
+//   To
+//   | EXAMPLE MERCHANT
+//   9360000000000000000
+//   Amount
+//   | Rp 30.000
+//   Transaction Date
+//   | 31 January 2026, 15:12 WIB
+//   Transaction Status
+//   | Successful
+//   ...
+//   Tip Amount
+//   | Rp 0
+// Older emails (2024–25): "You have sent your money and here are the details", "Rp199.900",
+// "27 September 2024 13:14 WIB", From "XX • 100000000000", no Status/Tip rows.
+
+function parseJago(t) {
+  const field = name => ((t.match(new RegExp('^' + name + '\\s*\\|\\s*(.+)$', 'm')) || [])[1] || '').trim();
+  const merchant = field('To').replace(/\s+\d{10,}$/, '').replace(/&amp;/g, '&'); // some are double-escaped
+  const amt = field('Amount').match(/(Rp|IDR)\s*([\d.,]+)/);
+  const tip = field('Tip Amount').match(/(Rp|IDR)\s*([\d.,]+)/);
+  const dt = field('Transaction Date').match(/(\d{1,2}) (\w{3})\w* (\d{4}),? (\d{2}:\d{2})/);
+  const status = field('Transaction Status');
+  if (!merchant || !amt || !dt || (status && !/success/i.test(status))) return [];
+
+  const date = `${dt[3]}-${MONTHS[dt[2].toUpperCase()]}-${dt[1].padStart(2, '0')}T${dt[4]}:00+07:00`;
+  const amount = parseAmount(amt[2]) + (tip ? parseAmount(tip[2]) : 0);
+  const start = t.search(/^From\b/m), end = t.search(/^Tip Amount.*(\n\|.*)?/m);
+  const tipLine = (t.slice(end).match(/^Tip Amount.*(\n\|.*)?/) || [''])[0];
+  return [{
+    date,
+    amount,
+    currency: 'IDR',
+    merchant: merchant.replace(/^%\s*/, ''),
+    raw: (start >= 0 && end > start ? t.slice(start, end) + tipLine : t).trim(),
+    key: makeKey(date, amount, 'IDR', field('From').replace(/\D/g, '').slice(-4)),
+  }];
+}
+
+const MONTHS = { JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06',
+                 JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12' };
 
 // ---------- helpers ----------
 
