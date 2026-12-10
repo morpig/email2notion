@@ -92,7 +92,7 @@ const PARSERS = [
 /** { source, txs } for the first parser that recognises the email, or null. */
 function parseMessage(msg) {
   const html = msg.getBody();
-  const texts = [html ? htmlToText(html) : '', maskNumbers(msg.getPlainBody() || '')].filter(Boolean);
+  const texts = [html ? htmlToText(html) : '', msg.getPlainBody() || ''].filter(Boolean);
   for (const p of PARSERS) {
     const t = texts.find(p.detect);
     if (t) return { source: p.source, txs: p.parse(t) };
@@ -104,8 +104,8 @@ function parseMessage(msg) {
 // HTML table "Time (WIB) | Amount | [Balance |] Description"; after htmlToText each transaction is:
 //   2026-01-31 11:20 | -US$10,00 | OVERBOOKING
 //   ATM Master 3DSEXAMPLE MERCHANT
-//   ••••0000 ••••0000 USD
-// ...followed by "Account ••••0000 (OCTO Savers USD)". Times are WIB (+07:00).
+//   5576000000000000 000000000001000 USD
+// ...followed by "Account 0000000000 (OCTO Savers USD)". Times are WIB (+07:00).
 
 // Some emails have an extra Balance column between Amount and Description.
 const OCTO_ROW =
@@ -114,7 +114,7 @@ const OCTO_ROW =
 function parseOcto(t) {
   const lines = t.split('\n');
   const accountLine = lines.find(l => /^Account /.test(l)) || '';
-  const last4 = (accountLine.match(/(\d{4})\b/) || [])[1] || '';
+  const last4 = ((accountLine.match(/Account\s+(\d+)/) || [])[1] || '').slice(-4);
   const out = [];
 
   for (let i = 0; i < lines.length; i++) {
@@ -160,7 +160,7 @@ const WALLETS = /GOPAY|OVO|DANA|SHOPEEPAY|KWIK/i;
 // The tracker adds exchange-rate lines (IDR per USD):
 //   ≈ US$1,00 @ 18.420                                  (on IDR rows)
 //   ≈ Rp 18.420,00 @ 18.420                             (on USD rows)
-//   FX US$1,00 → Rp 18.355,00 @ 18.355 (from ••••0000)  (IDR side of a USD→IDR conversion)
+//   FX US$1,00 → Rp 18.355,00 @ 18.355 (from 0000000000)  (IDR side of a USD→IDR conversion)
 const FX_LINE = /^(≈|FX )\s*.*@\s*([\d.,]+)/;
 
 let fxSeen = 0; // latest rate seen while parsing; sync() saves it as LAST_FX_RATE
@@ -204,7 +204,7 @@ function octoMerchant(desc) {
 }
 
 // ---------- Jenius credit card ----------
-//   Card number: ••••0000
+//   Card number: 000000******0000
 //   Merchant: % EXAMPLE MERCHANT ID
 //   Transaction date & time: 31 JAN 2026 07:40:04 WIB
 //   Total: IDR 50,000.00
@@ -212,7 +212,7 @@ function octoMerchant(desc) {
 
 function parseJenius(t) {
   const field = name => (t.match(new RegExp(name + ':\\s*(?:\\|\\s*)?(.+)')) || [])[1];
-  const card = ((field('Card number') || '').match(/(\d{4})\b/) || [])[1] || '';
+  const card = ((field('Card number') || '').match(/(\d{4})\s*$/) || [])[1] || '';
   const merchant = field('Merchant');
   const dt = (field('Transaction date & time') || '').match(/(\d{1,2}) (\w{3}) (\d{4}) (\d{2}:\d{2})/);
   const total = (field('Total') || '').match(/([A-Z]{3})\s*([\d.,]+)/);
@@ -247,13 +247,8 @@ function parseAmount(s) {
   return m ? Number(m[1].replace(/[.,]/g, '') + '.' + m[2]) : Number(s.replace(/[.,]/g, ''));
 }
 
-/** Keeps only the last 4 digits of long account/card/reference numbers. */
-function maskNumbers(s) {
-  return s.replace(/\d[\d*xX]{7,}/g, m => '••••' + m.slice(-4));
-}
-
 function htmlToText(html) {
-  return maskNumbers(html
+  return html
     .replace(/<(style|script|head)[\s\S]*?<\/\1>/gi, '')
     .replace(/\s+/g, ' ') // source line breaks mean nothing in HTML
     .replace(/<br\s*\/?>|<\/(p|div|tr|h\d|li|table)>/gi, '\n')
@@ -262,7 +257,7 @@ function htmlToText(html) {
     .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"').replace(/&#39;/g, "'")
     .split('\n').map(l => l.replace(/\s+/g, ' ').replace(/(\s*\|\s*)+$/, '').trim())
-    .filter(Boolean).join('\n'));
+    .filter(Boolean).join('\n');
 }
 
 // ---------- Notion ----------
