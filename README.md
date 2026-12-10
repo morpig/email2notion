@@ -4,10 +4,17 @@ Google Apps Script that copies bank transaction emails (Gmail label `Transaction
 
 ## Supported banks
 
-- **CIMB Niaga OCTO**: savings accounts (IDR and USD), via OCTO Tracker emails
-- **Jenius (SMBC Indonesia)**: credit card transaction notifications
-- **OCBC**: QR payment notifications (Successful QR Payment)
-- **Jago**: payment notifications ("You have made a payment to …")
+| Bank | Card | QR | Transfers / payments | Refunds | Currencies | Notes |
+|---|:---:|:---:|:---:|:---:|---|---|
+| OCTO (CIMB Niaga) | ✓ | ✓ | ✓ | ✓ | IDR, USD | Also top-ups and fees |
+| Jenius Debit | ✓ | | | | IDR, USD | |
+| Jenius CC | ✓ | | | ✓ | Any | Refund = cancelled transaction |
+| OCBC | | ✓ | | | IDR | Tip included |
+| Jago | | ✓ | ✓ | | IDR | Tip included, failed skipped |
+| Wise | ✓ | | | | Any | Time = email time |
+
+Refunds become negative rows.
+Foreign amounts are converted to IDR at the email's rate, the last OCTO rate (USD), or the rough rates in `DEFAULT_FX`.
 
 ## Setup
 
@@ -31,13 +38,14 @@ Then run `installTrigger` once.
 - `installTrigger`: run `sync` every 5 minutes
 - `resetWatermark`: re-scan the last 100 emails (existing rows are skipped)
 - `backfill`: import older emails (see below)
+- `fillSpend`: one-off, fill empty `Spend (IDR)` values (run again until "All rows filled")
 
 ## Backfill
 
 Set the bank and start date in `Code.gs`, push, then run `backfill`:
 
 ```js
-const BACKFILL = { bank: 'Jago', start: '2026-01-01' }; // bank: 'OCTO' | 'Jenius CC' | 'OCBC' | 'Jago' | '' (all)
+const BACKFILL = { bank: 'Jago', start: '2026-01-01' }; // bank: 'OCTO' | 'Jenius CC' | 'OCBC' | 'Jago' | 'Wise' | 'Jenius Debit' | '' (all)
 ```
 
 Each run stops after ~5 minutes; run it again to continue until the log says `Backfill finished`.

@@ -83,9 +83,13 @@ function importMessages(messages, props, { afterEach, deadline, only } = {}) {
         if (!parsed.txs.length) console.log(`No spending (${parsed.source}): ${msg.getSubject()}`);
         for (const tx of parsed.txs) {
           if (existing.keys.has(tx.key)) { console.log('Exists: ' + tx.merchant); continue; }
+          if (tx.cancels) { // name the reversal after the row it cancels, if we have it
+            const orig = existing.keys.get(tx.cancels);
+            tx.merchant = orig ? orig + ' (cancelled)' : 'Cancelled (' + parsed.source + ')';
+          }
           if (tx.currency === 'USD' && !tx.fxRate) tx.fxRate = Number(props.getProperty('LAST_FX_RATE')) || null;
           notionCreate({ ...tx, paidWith: parsed.source, gmailId: msg.getId() });
-          existing.keys.add(tx.key);
+          existing.keys.set(tx.key, tx.merchant);
           created++;
           console.log(`Created (${parsed.source}): ${tx.merchant} ${tx.amount} ${tx.currency}`);
         }
@@ -108,7 +112,7 @@ function byDate(messages) {
 //   bank:  a PARSERS source ('OCTO', 'Jenius CC', 'OCBC', 'Jago'), or '' for every bank
 //   start: first day to import (WIB)
 // Doesn't touch the sync watermark; rows already in Notion are skipped.
-const BACKFILL = { bank: 'Jago', start: '2026-01-01' };
+const BACKFILL = { bank: 'Jenius Debit', start: '2026-01-01' };
 
 /** Each run imports for ~5 minutes; run it again and it continues where it left off. */
 function backfill() {
@@ -152,10 +156,16 @@ const PARSERS = [
   { source: 'OCTO',      detect: t => /Time \(WIB\) \| Amount \|/.test(t), parse: parseOcto },
   { source: 'Jenius CC', detect: t => /Card number:/.test(t) && /Merchant:/.test(t) && /Total:/.test(t),
     parse: parseJenius },
+  { source: 'Jenius CC', detect: t => /Your transaction on Jenius [\d*]+ has been cancelled/.test(t) && /Total:/.test(t),
+    parse: parseJeniusCancel, search: '"transaction has been cancelled"' },
   { source: 'OCBC',      detect: t => /QR Payment request has been successful/.test(t) && /Amount Pay/.test(t),
     parse: parseOcbcQr, search: '"QR Payment request has been successful"' },
   { source: 'Jago',      detect: t => /You have (made a payment,|sent your money) and here are the details/.test(t) && /Transaction Date/.test(t),
     parse: parseJago, search: '"You have made a payment"' },
+  { source: 'Jenius Debit', detect: t => /A transaction of [A-Z]{3}[\d.,]+ was made from your m-Card/.test(t),
+    parse: parseJeniusDebit, search: '"was made from your m-Card"' },
+  { source: 'Wise',      detect: t => /You spent [\d.,]+ [A-Z]{3} at /.test(t) && /The Wise team/.test(t),
+    parse: parseWise, search: '"You spent"' },
 ];
 
 /** { source, txs } for the first parser that recognises the email, or null. */
@@ -163,7 +173,7 @@ function parseMessage(msg) {
   const html = msg.getBody();
   const tryText = t => {
     const p = t && PARSERS.find(p => p.detect(t));
-    return p ? { source: p.source, txs: p.parse(t) } : null;
+    return p ? { source: p.source, txs: p.parse(t, msg) } : null;
   };
   // Plain body only if the HTML wasn't recognised (each body fetch is a Gmail call).
   return tryText(html ? htmlToText(html) : '') || tryText(msg.getPlainBody() || '');
@@ -300,6 +310,56 @@ function parseJenius(t) {
   }];
 }
 
+// ---------- Jenius credit card: cancelled transaction ----------
+//   Your transaction on Jenius 000000******0000 has been cancelled. ...
+//   Merchant: Reversal Contactless Transaction        ← generic ("Refund", …), not the real merchant
+//   Transaction date & time: 31 JAN 2026 20:42:21 WIB ← same as the original transaction
+//   Total: USD 1.00
+// Date + total + card give the original's Key, so this becomes a negative row named after it.
+
+function parseJeniusCancel(t) {
+  const card = (t.match(/Your transaction on Jenius [\d*]*?(\d{4}) has been cancelled/) || [])[1] || '';
+  const field = name => (t.match(new RegExp(name + ':\\s*(?:\\|\\s*)?(.+)')) || [])[1];
+  const dt = (field('Transaction date & time') || '').match(/(\d{1,2}) (\w{3}) (\d{4}) (\d{2}:\d{2})/);
+  const total = (field('Total') || '').match(/([A-Z]{3})\s*([\d.,]+)/);
+  if (!dt || !total) return [];
+
+  const date = `${dt[3]}-${MONTHS[dt[2].toUpperCase()]}-${dt[1].padStart(2, '0')}T${dt[4]}:00+07:00`;
+  const amount = parseAmount(total[2]);
+  const start = t.search(/Your transaction on Jenius/), end = t.search(/Total:.*$/m);
+  return [{
+    date,
+    amount: -amount,
+    currency: total[1],
+    merchant: 'Cancelled',
+    raw: t.slice(start, end).trim() + '\n' + (t.match(/Total:.*$/m) || [''])[0],
+    cancels: makeKey(date, amount, total[1], card),
+    key: makeKey(date, -amount, total[1], card),
+  }];
+}
+
+// ---------- Jenius debit (m-Card) ----------
+//   A transaction of IDR18,854 was made from your m-Card (*** 0000) at EXAMPLE MERCHANT    CITY
+//   on 31-01-2026 20:40:07 UTC+07:00.
+// Merchant names sometimes end in a reference/phone number, which is dropped.
+
+function parseJeniusDebit(t) {
+  const m = t.replace(/\s+/g, ' ').match(
+    /A transaction of ([A-Z]{3})\s?([\d.,]+) was made from your m-Card \(\*+ ?(\d{4})\) at (.+?) on (\d{2})-(\d{2})-(\d{4}) (\d{2}:\d{2}):\d{2} UTC([+-]\d{2}:\d{2})/);
+  if (!m) return [];
+  const [sentence, currency, amt, last4, name, dd, mm, yyyy, hhmm, tz] = m;
+  const date = `${yyyy}-${mm}-${dd}T${hhmm}:00${tz}`;
+  const amount = parseAmount(amt);
+  return [{
+    date,
+    amount,
+    currency,
+    merchant: name.replace(/(\s+\d{6,})+$/, '').replace(/^%\s*/, '').trim() || name,
+    raw: sentence,
+    key: makeKey(date, amount, currency, last4),
+  }];
+}
+
 // ---------- OCBC QR payment ----------
 // After htmlToText:
 //   FROM
@@ -383,6 +443,28 @@ function parseJago(t) {
   }];
 }
 
+// ---------- Wise card ----------
+// After htmlToText:
+//   You spent 196,020 IDR at EXAMPLE MERCHANT.
+//   This used 5.66 USD and 3.87 GBP from your Wise account.
+// No time or card number in the body, so the email's timestamp is used.
+
+function parseWise(t, msg) {
+  const m = t.match(/You spent ([\d.,]+) ([A-Z]{3}) at (.+?)\.?\s*(?:\||$)/m);
+  if (!m) return [];
+  const date = new Date(msg.getDate().getTime() + 7 * 36e5).toISOString().slice(0, 19) + '+07:00';
+  const amount = parseAmount(m[1]);
+  const used = (t.match(/This used .+? from your Wise account\./) || [''])[0];
+  return [{
+    date,
+    amount,
+    currency: m[2],
+    merchant: m[3].replace(/^%\s*/, '').trim(),
+    raw: (m[0].replace(/\s*\|$/, '') + '\n' + used).trim(),
+    key: makeKey(date, amount, m[2], ''),
+  }];
+}
+
 const MONTHS = { JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06',
                  JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12' };
 
@@ -438,7 +520,7 @@ const select = s => ({ select: { name: s } });
 
 /** Gmail IDs and Keys of rows dated on/after `from` (paginated, 100 per request). */
 function notionExisting(from) {
-  const gmailIds = new Set(), keys = new Set();
+  const gmailIds = new Set(), keys = new Map(); // Key → row name
   let cursor;
   do {
     const r = notion(`databases/${dbId()}/query`, 'post', {
@@ -449,7 +531,7 @@ function notionExisting(from) {
     for (const p of r.results) {
       const t = prop => (p.properties[prop]?.rich_text || []).map(x => x.plain_text).join('');
       if (t('Gmail ID')) gmailIds.add(t('Gmail ID'));
-      if (t('Key')) keys.add(t('Key'));
+      if (t('Key')) keys.set(t('Key'), (p.properties.Name?.title || []).map(x => x.plain_text).join(''));
     }
     cursor = r.has_more ? r.next_cursor : undefined;
   } while (cursor);
@@ -470,8 +552,45 @@ function notionCreate(tx) {
       Key: text(tx.key),
       'Raw Data': text(oneLine(tx.raw)),
       'FX Rate': { number: tx.fxRate || null },
+      'Spend (IDR)': { number: spendIdr(tx.amount, tx.currency, tx.fxRate) },
     },
   });
+}
+
+// Rough IDR per unit, used when the email gives no rate (USD can use the last OCTO rate instead).
+const DEFAULT_FX = { USD: 16500, EUR: 19000, GBP: 22000, SGD: 12700 };
+
+/** Amount in whole rupiah. */
+function spendIdr(amount, currency, fxRate) {
+  if (currency === 'IDR' || !currency) return Math.round(amount);
+  return Math.round(amount * (fxRate || DEFAULT_FX[currency] || 1));
+}
+
+/**
+ * One-off: fill "Spend (IDR)" on rows where it's empty. Stops after ~5 minutes;
+ * run again until it logs "All rows filled".
+ */
+function fillSpend() {
+  const deadline = Date.now() + 5 * 60 * 1000;
+  let filled = 0;
+  while (Date.now() < deadline) {
+    const r = notion(`databases/${dbId()}/query`, 'post', {
+      filter: { property: 'Spend (IDR)', number: { is_empty: true } },
+      page_size: 100,
+    });
+    if (!r.results.length) return console.log(`All rows filled (${filled} this run)`);
+    for (const p of r.results) {
+      if (Date.now() > deadline) break;
+      const amount = p.properties.Amount.number || 0;
+      const currency = p.properties.Currency.select?.name;
+      const fx = p.properties['FX Rate'].number;
+      notion('pages/' + p.id, 'patch', {
+        properties: { 'Spend (IDR)': { number: spendIdr(amount, currency, fx) } },
+      });
+      filled++;
+    }
+  }
+  console.log(`${filled} filled — run fillSpend again to continue`);
 }
 
 // ---------- one-time setup ----------
